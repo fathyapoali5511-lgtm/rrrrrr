@@ -1,0 +1,409 @@
+
+"use strict";
+function $(id){ return document.getElementById(id); }
+function esc(s){
+  return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+function highlight(code){
+  var safe = esc(code);
+  return safe.replace(/(&quot;[^&]*?&quot;)|\b(let|if|else|for|function|return|true|false|typeof)\b|\b(console|log|Number|Math|max|min|push)\b|\b(\d+(?:\.\d+)?)\b/g,
+    function(m, str, kw, fn, num){
+      if (str) return '<span class="str">' + str + '</span>';
+      if (kw)  return '<span class="kw">' + kw + '</span>';
+      if (fn)  return '<span class="fn">' + fn + '</span>';
+      return '<span class="num-tok">' + num + '</span>';
+    });
+}
+function shuffle(arr){
+  var a = arr.slice();
+  for (var i = a.length - 1; i > 0; i--){
+    var j = Math.floor(Math.random() * (i + 1));
+    var t = a[i]; a[i] = a[j]; a[j] = t;
+  }
+  return a;
+}
+var LETTERS = ["أ","ب","ج","د"];
+
+/* حالة الجلسة: أفضل نتيجة وآخر محاولة لكل اختبار */
+var sessionBest = {1:null, 2:null, 3:null, 4:null, 5:null};
+var sessionLast = {1:null, 2:null, 3:null, 4:null, 5:null};
+var attempts = {1:0, 2:0, 3:0, 4:0, 5:0};
+
+var state = null;
+var timerId = null;
+
+function showView(name){
+  ["home","quiz","result"].forEach(function(v){
+    $("view-" + v).classList.toggle("hidden", v !== name);
+  });
+  window.scrollTo(0,0);
+  setTimeout(function(){ window.scrollTo(0,0); }, 60);
+}
+
+function updateHomeBest(){
+  [1,2,3,4,5].forEach(function(id){
+    var el = $("best-exam" + id);
+    if (sessionBest[id] === null){
+      el.innerHTML = "أفضل نتيجة في هذه الجلسة: <b>لم تُحل بعد</b>";
+    } else {
+      el.innerHTML = "أفضل نتيجة في هذه الجلسة: <b><span class='ltr-num'>" + sessionBest[id] + " / 20</span></b>" +
+        " &nbsp;·&nbsp; آخر محاولة: <b><span class='ltr-num'>" + sessionLast[id] + " / 20</span></b>" +
+        (sessionBest[id] >= 12 ? " &nbsp;·&nbsp; ناجح ✓" : " &nbsp;·&nbsp; النجاح من 12");
+    }
+  });
+  var doneCount = [1,2,3,4,5].filter(function(id){ return sessionBest[id] !== null; }).length;
+  var passCount = [1,2,3,4,5].filter(function(id){ return sessionBest[id] !== null && sessionBest[id] >= 12; }).length;
+  $("progress-summary-text").textContent = doneCount === 0
+    ? "لم تحل أي اختبار بعد في هذه الجلسة"
+    : "حللت " + doneCount + " من 5 اختبارات · ناجح في " + passCount + " منها";
+  $("progress-summary-fill").style.width = (doneCount / 5 * 100) + "%";
+}
+
+function startQuiz(examId, mode){
+  attempts[examId]++;
+  var source = EXAMS[examId].questions;
+  var ordered = source.slice(); /* ترتيب الأسئلة ثابت دائمًا على ترتيب موضوعات الفيديو */
+  var questions = ordered.map(function(q){
+    var idx = q.choices.map(function(_, i){ return i; });
+    idx = shuffle(idx); /* خلط الاختيارات دائمًا حتى لا يُحفظ موضع الإجابة */
+    return {
+      skill: q.skill, tag: q.tag, q: q.q, code: q.code,
+      explain: q.explain, trace: q.trace,
+      choices: idx.map(function(i){ return q.choices[i]; }),
+      answer: idx.indexOf(q.answer)
+    };
+  });
+  state = {
+    examId: examId, mode: mode, questions: questions,
+    answers: questions.map(function(){ return null; }),
+    checked: questions.map(function(){ return false; }),
+    flagged: {},
+    current: 0,
+    secondsLeft: 40 * 60,
+    finished: false
+  };
+  $("quiz-exam-name").textContent = EXAMS[examId].name;
+  $("quiz-mode-chip").textContent = mode === "training" ? "وضع التدريب — تصحيح فوري" : "وضع الامتحان — 40 دقيقة";
+  $("quiz-timer").classList.toggle("hidden", mode !== "exam");
+  $("btn-check").classList.toggle("hidden", mode !== "training");
+  buildPalette();
+  renderQuestion();
+  showView("quiz");
+  stopTimer();
+  if (mode === "exam"){
+    updateTimerLabel();
+    timerId = setInterval(function(){
+      state.secondsLeft--;
+      updateTimerLabel();
+      if (state.secondsLeft <= 0){
+        stopTimer();
+        finishQuiz(true);
+      }
+    }, 1000);
+  }
+}
+function stopTimer(){ if (timerId){ clearInterval(timerId); timerId = null; } }
+function updateTimerLabel(){
+  var s = Math.max(0, state.secondsLeft);
+  var mm = String(Math.floor(s / 60)).padStart(2,"0");
+  var ss = String(s % 60).padStart(2,"0");
+  var el = $("quiz-timer");
+  el.textContent = mm + ":" + ss;
+  el.classList.toggle("low", s <= 5 * 60);
+}
+
+function buildPalette(){
+  var pal = $("palette");
+  pal.innerHTML = "";
+  state.questions.forEach(function(_, i){
+    var b = document.createElement("button");
+    b.type = "button";
+    b.textContent = i + 1;
+    b.setAttribute("aria-label", "السؤال " + (i + 1));
+    b.addEventListener("click", function(){
+      state.current = i;
+      renderQuestion();
+    });
+    pal.appendChild(b);
+  });
+}
+function refreshPalette(){
+  var buttons = $("palette").children;
+  for (var i = 0; i < buttons.length; i++){
+    var b = buttons[i];
+    b.className = "";
+    if (state.mode === "training" && state.checked[i]){
+      b.classList.add(state.answers[i] === state.questions[i].answer ? "p-correct" : "p-wrong");
+    } else if (state.answers[i] !== null){
+      b.classList.add("answered");
+    }
+    if (state.flagged[i]) b.classList.add("flagged");
+    if (i === state.current) b.classList.add("current");
+  }
+  var answered = state.answers.filter(function(a){ return a !== null; }).length;
+  $("progress-fill").style.width = (answered / state.questions.length * 100) + "%";
+  $("progress-label").textContent = "أجبت عن " + answered + " من " + state.questions.length +
+    " سؤالًا · أنت الآن في السؤال " + (state.current + 1);
+}
+
+function traceTable(trace){
+  var rows = trace.map(function(r){
+    return "<tr><td class='mono'>" + esc(r[0]) + "</td><td>" + esc(r[1]) + "</td></tr>";
+  }).join("");
+  return "<table class='trace'><caption>تتبّع الذاكرة RAM خطوة بخطوة</caption>" +
+    "<tr><th>السطر / الخطوة</th><th>حالة المتغيرات والناتج</th></tr>" + rows + "</table>";
+}
+
+function renderQuestion(){
+  var i = state.current;
+  var q = state.questions[i];
+  $("q-num").textContent = "السؤال " + (i + 1) + " من " + state.questions.length;
+  $("q-skill").textContent = SKILLS[q.skill];
+  $("q-tag").textContent = q.tag;
+  $("q-text").textContent = q.q;
+  var codeEl = $("q-code");
+  if (q.code){
+    codeEl.innerHTML = highlight(q.code);
+    codeEl.classList.remove("hidden");
+  } else {
+    codeEl.classList.add("hidden");
+  }
+
+  var locked = state.mode === "training" && state.checked[i];
+  var box = $("q-choices");
+  box.innerHTML = "";
+  q.choices.forEach(function(choice, ci){
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "choice";
+    var isArabic = /[\u0600-\u06FF]/.test(choice);
+    var body = isArabic
+      ? "<span class='choice-body'>" + esc(choice) + "</span>"
+      : "<span class='choice-body ltr'>" + highlight(choice) + "</span>";
+    var mark = "";
+    if (locked && ci === q.answer){ btn.classList.add("correct"); mark = "<span class='mark' style='color:var(--green)'>✓</span>"; }
+    else if (locked && ci === state.answers[i]){ btn.classList.add("wrong"); mark = "<span class='mark' style='color:var(--red)'>✕</span>"; }
+    else if (state.answers[i] === ci){ btn.classList.add("selected"); }
+    btn.innerHTML = "<span class='letter'>" + LETTERS[ci] + "</span>" + body + mark;
+    btn.disabled = locked;
+    btn.addEventListener("click", function(){
+      state.answers[i] = ci;
+      renderQuestion();
+    });
+    box.appendChild(btn);
+  });
+
+  var fb = $("q-feedback");
+  if (locked){
+    var ok = state.answers[i] === q.answer;
+    fb.innerHTML = "<div class='feedback " + (ok ? "ok" : "bad") + "' aria-live='polite'>" +
+      "<h4>" + (ok ? "إجابة صحيحة، أحسنت ✓" : "إجابة غير صحيحة ✕ — الإجابة الصحيحة هي (" + LETTERS[q.answer] + ")") + "</h4>" +
+      "<p>" + esc(q.explain) + "</p>" + traceTable(q.trace) + "</div>";
+  } else {
+    fb.innerHTML = "";
+  }
+
+  $("btn-check").disabled = state.answers[i] === null || locked;
+  $("btn-check").textContent = locked ? "تم التحقق من هذا السؤال" : "تحقق من الإجابة";
+  $("btn-prev").disabled = i === 0;
+  $("btn-next").disabled = i === state.questions.length - 1;
+  var flagBtn = $("btn-flag");
+  flagBtn.classList.toggle("flagged", !!state.flagged[i]);
+  flagBtn.textContent = state.flagged[i] ? "مُعلَّم للمراجعة ⚑" : "تعليم للمراجعة";
+  refreshPalette();
+}
+
+function openModal(html){
+  $("modal-root").innerHTML =
+    "<div class='modal-backdrop' id='modal-backdrop'><div class='modal' role='dialog' aria-modal='true'>" +
+    html + "</div></div>";
+  $("modal-backdrop").addEventListener("click", function(e){
+    if (e.target === this) closeModal();
+  });
+}
+function closeModal(){ $("modal-root").innerHTML = ""; }
+
+function askSubmit(){
+  var unanswered = state.answers.filter(function(a){ return a === null; }).length;
+  var flaggedCount = Object.keys(state.flagged).filter(function(k){ return state.flagged[k]; }).length;
+  var warn = "";
+  if (unanswered > 0 || flaggedCount > 0){
+    warn = "<div class='warn'>" +
+      (unanswered > 0 ? "تنبيه: يوجد " + unanswered + " سؤال بلا إجابة. " : "") +
+      (flaggedCount > 0 ? "ويوجد " + flaggedCount + " سؤال مُعلَّم للمراجعة." : "") +
+      "</div>";
+  }
+  openModal(
+    "<h3>تسليم " + EXAMS[state.examId].name + "؟</h3>" +
+    "<p>بعد التسليم ستظهر درجتك من 20 وتحليل مهاراتك ومراجعة كاملة لكل الأسئلة، ولن تتمكن من تعديل إجاباتك في هذه المحاولة.</p>" +
+    warn +
+    "<div class='row'>" +
+      "<button class='btn btn-green' id='modal-confirm-submit'>نعم، سلّم الآن</button>" +
+      "<button class='btn btn-ghost' id='modal-cancel'>رجوع للحل</button>" +
+    "</div>");
+  $("modal-confirm-submit").addEventListener("click", function(){
+    closeModal();
+    finishQuiz(false);
+  });
+  $("modal-cancel").addEventListener("click", closeModal);
+}
+
+function askQuit(){
+  openModal(
+    "<h3>العودة للصفحة الرئيسية؟</h3>" +
+    "<p>ستتوقف هذه المحاولة الآن ولن تُحسب نتيجتها. يمكنك البدء من جديد في أي وقت.</p>" +
+    "<div class='row'>" +
+      "<button class='btn btn-danger' id='modal-confirm-quit'>نعم، اخرج</button>" +
+      "<button class='btn btn-ghost' id='modal-cancel-quit'>أكمل الحل</button>" +
+    "</div>");
+  $("modal-confirm-quit").addEventListener("click", function(){
+    closeModal();
+    stopTimer();
+    state = null;
+    updateHomeBest();
+    showView("home");
+  });
+  $("modal-cancel-quit").addEventListener("click", closeModal);
+}
+
+function finishQuiz(autoByTime){
+  if (!state || state.finished) return;
+  state.finished = true;
+  stopTimer();
+  var score = 0;
+  var skillTotal = {}, skillRight = {};
+  Object.keys(SKILLS).forEach(function(k){ skillTotal[k] = 0; skillRight[k] = 0; });
+  state.questions.forEach(function(q, i){
+    skillTotal[q.skill]++;
+    if (state.answers[i] === q.answer){ score++; skillRight[q.skill]++; }
+  });
+  var pct = Math.round(score / state.questions.length * 100);
+  var passed = score >= 12;
+
+  if (sessionBest[state.examId] === null || score > sessionBest[state.examId]){
+    sessionBest[state.examId] = score;
+  }
+  sessionLast[state.examId] = score;
+  updateHomeBest();
+
+  $("result-exam-label").textContent = EXAMS[state.examId].name +
+    " · " + (state.mode === "training" ? "وضع التدريب" : "وضع الامتحان") +
+    (autoByTime ? " · انتهى الوقت وتم التسليم تلقائيًا" : "");
+  $("result-score").textContent = score;
+  var chip = $("result-pass-chip");
+  chip.textContent = passed ? "ناجح ✓ — " + pct + "%" : "لم تصل لدرجة النجاح بعد — " + pct + "%";
+  chip.className = "pass-chip " + (passed ? "pass" : "fail");
+  $("result-message").textContent =
+    score === 20 ? "علامة كاملة! أنت جاهز تمامًا، حافظ على هذا المستوى وراجع الأفخاخ الأربعة قبل الامتحان." :
+    score >= 16 ? "ممتاز! مستواك قوي جدًا، راجع الأسئلة الخاطئة بالأسفل لتصل إلى العلامة الكاملة." :
+    passed ? "أحسنت، تجاوزت درجة النجاح 12 من 20. راجع تحليل المهارات والأسئلة الخاطئة لرفع درجتك أكثر." :
+    score >= 8 ? "قريب من النجاح! راجع الشرح وتتبّع RAM لكل سؤال خاطئ، ثم أعد المحاولة في وضع التدريب." :
+    "لا بأس، هذه بداية التعلم. ابدأ بوضع التدريب واقرأ شرح كل سؤال خطوة بخطوة، وستتحسن بسرعة.";
+
+  var bars = "";
+  Object.keys(SKILLS).forEach(function(k){
+    if (!skillTotal[k]) return;
+    var p = Math.round(skillRight[k] / skillTotal[k] * 100);
+    var cls = p >= 75 ? "strong" : (p >= 50 ? "mid" : "weak");
+    bars += "<div class='skill-row'><div class='lbl'><span>" + SKILLS[k] + "</span>" +
+      "<span class='ltr-num'>" + skillRight[k] + " / " + skillTotal[k] + " (" + p + "%)</span></div>" +
+      "<div class='skill-track'><div class='skill-fill " + cls + "' style='width:" + p + "%'></div></div></div>";
+  });
+  $("skill-bars").innerHTML = bars;
+
+  $("cert-zone").classList.toggle("hidden", !passed);
+  $("cert-output").innerHTML = "";
+  $("cert-name-input").value = "";
+
+  var review = "";
+  state.questions.forEach(function(q, i){
+    var mine = state.answers[i];
+    var ok = mine === q.answer;
+    review += "<article class='review-item'>" +
+      "<div class='head'><span class='q-num'>السؤال " + (i + 1) + "</span>" +
+      "<span class='skill-tag'>" + SKILLS[q.skill] + "</span>" +
+      "<span class='trap-tag'>" + esc(q.tag) + "</span>" +
+      "<span class='verdict " + (ok ? "ok" : "bad") + "'>" + (ok ? "صحيحة ✓" : "خاطئة ✕") + "</span></div>" +
+      "<p class='q-text'>" + esc(q.q) + "</p>" +
+      (q.code ? "<pre class='code'>" + highlight(q.code) + "</pre>" : "") +
+      "<div class='answer-line " + (ok ? "right" : "yours-bad") + "'>إجابتك: " +
+        (mine === null ? "<span class='val'>بلا إجابة</span>" :
+          "(" + LETTERS[mine] + ") <span class='val' dir='auto'>" + esc(q.choices[mine]) + "</span>") + "</div>" +
+      (ok ? "" : "<div class='answer-line right'>الإجابة الصحيحة: (" +
+        LETTERS[q.answer] + ") <span class='val' dir='auto'>" + esc(q.choices[q.answer]) + "</span></div>") +
+      "<details class='explain-box'><summary>الشرح وتتبّع الذاكرة RAM</summary>" +
+      "<p>" + esc(q.explain) + "</p>" + traceTable(q.trace) + "</details>" +
+      "</article>";
+  });
+  $("review-list").innerHTML = review;
+  showView("result");
+}
+
+function issueCertificate(){
+  var name = $("cert-name-input").value.trim();
+  if (!name){
+    $("cert-name-input").focus();
+    $("cert-name-input").placeholder = "اكتب الاسم أولًا لإصدار الشهادة";
+    return;
+  }
+  var score = sessionLast[state.examId];
+  var pct = Math.round(score / 20 * 100);
+  var dateStr = new Date().toLocaleDateString("ar-EG", {year:"numeric", month:"long", day:"numeric"});
+  $("cert-output").innerHTML =
+    "<div class='certificate' id='certificate'>" +
+      "<div class='cert-kicker'>تدريب TOFAS — أولى ثانوي · برمجة وذكاء اصطناعي JavaScript</div>" +
+      "<h3>شهادة إتمام</h3>" +
+      "<p>نشهد بأن الطالب / الطالبة</p>" +
+      "<div class='cert-name'>" + esc(name) + "</div>" +
+      "<p>قد أتمّ بنجاح <b>" + EXAMS[state.examId].name + "</b> التدريبي على نمط منصة QUREO، " +
+      "وحقق درجة</p>" +
+      "<div class='cert-score'>" + score + " من 20 (" + pct + "%)</div>" +
+      "<p>وهي أعلى من درجة النجاح 12 من 20 (60%). مع أطيب التمنيات بالتفوق في الامتحان الرسمي.</p>" +
+      "<div class='cert-foot'><span>التاريخ: " + esc(dateStr) + "</span>" +
+      "<span>تنفيذ: م. فتحي بخيت محمد — 01092518174</span></div>" +
+    "</div>" +
+    "<div class='print-hint no-print'>للطباعة أو الحفظ PDF: افتح قائمة المتصفح واختر «طباعة»، وستظهر الشهادة وحدها في صفحة الطباعة.</div>";
+  $("certificate").scrollIntoView({behavior:"smooth", block:"center"});
+}
+
+/* ربط الأزرار */
+document.querySelectorAll("[data-start]").forEach(function(btn){
+  btn.addEventListener("click", function(){
+    startQuiz(parseInt(btn.getAttribute("data-start"), 10), btn.getAttribute("data-mode"));
+  });
+});
+$("btn-prev").addEventListener("click", function(){
+  if (state.current > 0){ state.current--; renderQuestion(); }
+});
+$("btn-next").addEventListener("click", function(){
+  if (state.current < state.questions.length - 1){ state.current++; renderQuestion(); }
+});
+$("btn-flag").addEventListener("click", function(){
+  state.flagged[state.current] = !state.flagged[state.current];
+  renderQuestion();
+});
+$("btn-check").addEventListener("click", function(){
+  if (state.answers[state.current] !== null){
+    state.checked[state.current] = true;
+    renderQuestion();
+  }
+});
+$("btn-submit").addEventListener("click", askSubmit);
+$("btn-quit").addEventListener("click", askQuit);
+$("btn-retry").addEventListener("click", function(){
+  startQuiz(state.examId, state.mode);
+});
+$("btn-home").addEventListener("click", function(){
+  updateHomeBest();
+  showView("home");
+});
+$("btn-cert").addEventListener("click", issueCertificate);
+$("cert-name-input").addEventListener("keydown", function(e){
+  if (e.key === "Enter") issueCertificate();
+});
+
+/* تلوين أكواد قسم الأفخاخ */
+document.querySelectorAll("pre.code[data-code]").forEach(function(el){
+  el.innerHTML = highlight(el.textContent);
+});
+updateHomeBest();
